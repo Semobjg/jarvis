@@ -12,6 +12,8 @@ notes.txt
 # 贾维斯记住的关于你的事
 memory.json
 .jarvis_key
+jarvis.log
+ui-preview.png
 
 # ===== 个人克隆音 / 大音频文件 / 宣传视频 =====
 *.wav

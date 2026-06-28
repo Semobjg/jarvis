@@ -36,6 +36,7 @@ class Microphone:
         )
         self.threshold = 500.0   # 会在 calibrate() 里更新
         self.on_speech_start = None   # 检测到有人开口时回调（给桌宠显示"聆听"用）
+        self.on_level = None          # 每帧音量回调，供桌宠显示真实麦克风粒子
 
     def _on_audio(self, indata, frames, time_info, status) -> None:  # noqa: ANN001
         self._q.put(indata[:, 0].copy())
@@ -81,7 +82,10 @@ class Microphone:
         speaking = False
 
         for frame in self._frames():
-            loud = _rms(frame) > self.threshold
+            level = _rms(frame)
+            if self.on_level:
+                self.on_level(min(1.0, level / max(self.threshold, 1.0)))
+            loud = level > self.threshold
             if speaking:
                 buf.append(frame)
                 silence = 0 if loud else silence + 1

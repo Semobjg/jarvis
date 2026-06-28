@@ -87,6 +87,13 @@ def _cue() -> None:
     )
 
 
+def _ack_wake(ui) -> None:  # noqa: ANN001
+    """每次识别到唤醒词都给用户一个明确回应。"""
+    ui.set_state("speaking")
+    ui.reply("我在")
+    tts.speak("我在", blocking=True)
+
+
 # ---- UI 抽象：命令行 / 桌宠 共用同一套接口 --------------------------
 
 class CliUI:
@@ -119,6 +126,8 @@ def run_assistant(ui, stop: threading.Event) -> None:
 
     ui.log("⏳ 正在校准麦克风环境噪音，请保持安静…")
     with Microphone() as mic:
+        if hasattr(ui, "set_audio_level"):
+            mic.on_level = ui.set_audio_level
         mic.on_speech_start = lambda: ui.set_state("listening")
         ui.log(f"✓ 就绪！喊「贾维斯」或点一下桌宠唤醒我。（噪音阈值 {mic.threshold:.0f}）\n")
 
@@ -155,9 +164,8 @@ def run_assistant(ui, stop: threading.Event) -> None:
                     continue
                 _cue()
                 command = _strip_wake_word(text)
+                _ack_wake(ui)
                 if not command:                    # 只喊了名字，应答后等命令
-                    ui.set_state("speaking")
-                    tts.speak("我在", blocking=True)
                     mic.flush()
                     ui.set_state("idle")
                     awake_until = time.time() + config.ACTIVE_TIMEOUT
@@ -168,11 +176,21 @@ def run_assistant(ui, stop: threading.Event) -> None:
                     if cloud_res.text:
                         command = _strip_wake_word(cloud_res.text)
             else:
+                if _has_wake_word(text):
+                    _cue()
+                    command = _strip_wake_word(text)
+                    _ack_wake(ui)
+                    if not command:
+                        mic.flush()
+                        ui.set_state("idle")
+                        awake_until = time.time() + config.ACTIVE_TIMEOUT
+                        continue
+                else:
+                    command = text
                 # 清醒时同样过滤噪音幻听，避免把背景声/自己的回声当成命令
                 if (res.no_speech > config.WAKE_MAX_NO_SPEECH
                         or res.avg_logprob < config.WAKE_MIN_LOGPROB):
                     continue
-                command = text
 
             ui.heard(command)
             ui.set_state("thinking")

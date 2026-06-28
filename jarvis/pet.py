@@ -25,6 +25,7 @@ import json
 import math
 import os
 import queue
+import random
 import shutil
 import subprocess
 import sys
@@ -76,18 +77,21 @@ RXE = W - 24                    # 右栏右边界
 CXL, CYL = 168, 256             # 弧反应堆中心（左栏）
 REACTOR_R = 76
 
-# 深青电影色调
-TEAL = (40, 188, 205)           # 主色
-TEAL_HI = (130, 240, 248)       # 高亮
-TEAL_DIM = (24, 92, 104)        # 暗
-GRID = (32, 120, 130)           # 网格线
-INK = (4, 9, 11)                # 面板底色
+# 深空 HUD 色调：青蓝主光 + 少量琥珀警戒色，避免整屏单一发绿
+TEAL = (35, 214, 232)           # 主色
+TEAL_HI = (168, 252, 255)       # 高亮
+TEAL_DIM = (20, 93, 112)        # 暗
+BLUE = (45, 132, 255)           # 技术蓝
+GREEN = (84, 238, 170)          # 正常态
+AMBER = (245, 168, 72)          # 警戒态
+GRID = (30, 110, 140)           # 网格线
+INK = (2, 6, 9)                 # 面板底色
 
 STATE_COLOR = {
-    "idle": (40, 190, 208),
-    "listening": (52, 220, 158),
-    "thinking": (236, 182, 92),
-    "speaking": (118, 236, 248),
+    "idle": TEAL,
+    "listening": TEAL_HI,
+    "thinking": AMBER,
+    "speaking": TEAL_HI,
 }
 STATE_LABEL = {
     "idle": "STANDBY", "listening": "LISTENING",
@@ -143,8 +147,9 @@ class Telemetry:
     def __init__(self) -> None:
         self._boot = self._read_boottime()
         self._ncpu = os.cpu_count() or 8
-        self._cache: dict = {"batt": (None, False), "disk": (0, 0)}
-        self._next = {"batt": 0.0, "disk": 0.0}
+        self._cache: dict = {"batt": (None, False), "disk": (0, 0),
+                             "cpu": 0.0}
+        self._next = {"batt": 0.0, "disk": 0.0, "cpu": 0.0}
         self._cpu = winops.CpuSampler() if config.IS_WINDOWS else None
         self._disk_root = ((os.environ.get("SystemDrive") or "C:") + "\\"
                            if config.IS_WINDOWS else "/")
@@ -205,11 +210,34 @@ class Telemetry:
         if self._cpu is not None:                  # Windows：用 CPU 占用率近似
             frac = self._cpu.percent()
             return frac * self._ncpu, frac
+        frac = self.cpu_percent()
         try:
             la = os.getloadavg()[0]
         except (OSError, AttributeError):
             la = 0.0
-        return la, min(1.0, la / self._ncpu)
+        return la, frac
+
+    def cpu_percent(self) -> float:
+        """当前 CPU 占用率（0~1）。macOS 上用 ps 汇总各进程 %CPU，节流采样。"""
+        if time.time() < self._next["cpu"]:
+            return self._cache["cpu"]
+        frac = 0.0
+        if self._cpu is not None:
+            frac = self._cpu.percent()
+        else:
+            try:
+                out = subprocess.check_output(
+                    ["ps", "-A", "-o", "%cpu="], text=True, timeout=2)
+                total = sum(float(x) for x in out.split() if x.strip())
+                frac = total / (100.0 * self._ncpu)
+            except Exception:  # noqa: BLE001
+                try:
+                    frac = min(1.0, os.getloadavg()[0] / self._ncpu)
+                except Exception:  # noqa: BLE001
+                    frac = 0.0
+        self._cache["cpu"] = max(0.0, min(1.0, frac))
+        self._next["cpu"] = time.time() + 1.5
+        return self._cache["cpu"]
 
 
 class Weather:
@@ -276,6 +304,9 @@ class DesktopPet:
         self._state = "idle"
         self._phase = 0.0
         self._lines: list[tuple[str, str]] = []
+        self._audio_level = 0.0
+        self._audio_peak_until = 0.0
+        self._particles: list[dict[str, float]] = []
         self._tele = Telemetry()
         self._weather = Weather()
         self._notes = Notes()
@@ -330,6 +361,9 @@ class DesktopPet:
     # ---- 线程安全接口（签名与旧版一致）----------------------------
     def set_state(self, state: str) -> None:
         self._q.put(("state", state))
+
+    def set_audio_level(self, level: float) -> None:
+        self._q.put(("audio", max(0.0, min(1.0, level))))
 
     def log(self, text: str) -> None:
         print(text)
@@ -388,6 +422,9 @@ class DesktopPet:
         d.line([x0 * S, y0 * S, x1 * S, y1 * S], fill=fill,
                width=max(1, int(width * S)))
 
+    def _rect(self, d, x0, y0, x1, y1, **kw) -> None:
+        d.rectangle([x0 * S, y0 * S, x1 * S, y1 * S], **kw)
+
     def _txt(self, d, x, y, text, font, fill, anchor="la") -> None:
         d.text((x * S, y * S), text, font=font, fill=fill, anchor=anchor)
 
@@ -404,11 +441,16 @@ class DesktopPet:
                 kind, val = self._q.get_nowait()
                 if kind == "state":
                     self._state = val
+                elif kind == "audio":
+                    self._audio_level = self._audio_level * 0.65 + val * 0.35
+                    if val > 0.55:
+                        self._audio_peak_until = time.time() + 0.45
                 elif kind == "line":
                     self._push_line(*val)
         except queue.Empty:
             pass
 
+        self._audio_level *= 0.96
         self._phase += 0.14
         img = self._render()
         self._photo = ImageTk.PhotoImage(img)
@@ -437,51 +479,81 @@ class DesktopPet:
         d = ImageDraw.Draw(big)
         m = 6
         d.rounded_rectangle([m * S, m * S, (W - m) * S, (H - m) * S],
-                            radius=18 * S, fill=(3, 7, 9, 247))
+                            radius=18 * S, fill=(*INK, 248))
 
         ix0, iy0, ix1, iy1 = m + 4, m + 4, W - m - 4, H - m - 4
-        # 网格（极淡，仅做底纹）
+        # 双密度网格 + 中心十字校准线
         gx = ix0
         while gx < ix1:
-            self._line(d, gx, iy0, gx, iy1, 1, (*GRID, 8))
-            gx += 40
+            major = (gx - ix0) % 80 == 0
+            self._line(d, gx, iy0, gx, iy1, 1,
+                       (*GRID, 22 if major else 9))
+            gx += 20
         gy = iy0
         while gy < iy1:
-            self._line(d, ix0, gy, ix1, gy, 1, (*GRID, 8))
-            gy += 40
+            major = (gy - iy0) % 80 == 0
+            self._line(d, ix0, gy, ix1, gy, 1,
+                       (*GRID, 22 if major else 9))
+            gy += 20
+        for off in (-1, 1):
+            self._line(d, CXL + off, 126, CXL + off, 376, 1, (*BLUE, 30))
+            self._line(d, 48, CYL + off, 290, CYL + off, 1, (*BLUE, 24))
+
+        # 斜向电路轨迹和微刻度，让界面更像扫描仪而不是普通卡片
+        for x in range(54, W - 70, 90):
+            self._line(d, x, 116, x + 34, 94, 1, (*BLUE, 38))
+            self._line(d, x + 52, H - 62, x + 88, H - 84, 1, (*BLUE, 34))
+        for x in range(RX, RXE, 18):
+            self._line(d, x, 104, x, 110, 1, (*TEAL_DIM, 95))
+        for y in range(132, 456, 14):
+            self._line(d, DIV_X - 3, y, DIV_X + 3, y, 1, (*TEAL_DIM, 80))
+
         # CRT 扫描线（极淡，不压字）
         sy = iy0
         while sy < iy1:
-            self._line(d, ix0, sy, ix1, sy, 1, (0, 12, 14, 8))
+            self._line(d, ix0, sy, ix1, sy, 1, (0, 18, 24, 9))
             sy += 4
 
         # 文字区凹陷底板：盖掉底纹、衬高对比，让字更清晰
         for x0, y0, x1, y1 in (
+            (24, 16, 266, 98),                  # 时间
+            (RX - 14, 16, RXE + 10, 98),        # CPU 顶栏
             (RX - 12, 112, RXE + 10, 466),     # 右栏 SYSTEM + NOTES
             (24, 470, W - 24, H - 32),          # 底部转写台账
         ):
             d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S],
-                                radius=9 * S, fill=(0, 4, 6, 165))
+                                radius=7 * S, fill=(0, 6, 10, 178))
+
+        # 顶部状态带
+        self._rect(d, 28, 104, W - 28, 108, fill=(*TEAL, 85))
+        self._rect(d, RX - 10, 20, RXE + 8, 23, fill=(*BLUE, 105))
+        self._rect(d, RX - 10, 93, RXE + 8, 96, fill=(*TEAL_DIM, 130))
 
         # 面板描边 + 四角 L 装饰
         d.rounded_rectangle([m * S, m * S, (W - m) * S, (H - m) * S],
-                            radius=18 * S, outline=(*TEAL_DIM, 210),
+                            radius=18 * S, outline=(*TEAL_DIM, 220),
                             width=max(1, int(1.5 * S)))
+        d.rounded_rectangle([(m + 3) * S, (m + 3) * S,
+                             (W - m - 3) * S, (H - m - 3) * S],
+                            radius=15 * S, outline=(*BLUE, 70),
+                            width=max(1, int(1 * S)))
         c = 24
         for cx, cy, sx, sy2 in ((m + 14, m + 14, 1, 1), (W - m - 14, m + 14, -1, 1),
                                 (m + 14, H - m - 14, 1, -1),
                                 (W - m - 14, H - m - 14, -1, -1)):
             self._line(d, cx, cy, cx + sx * c, cy, 2, (*TEAL, 235))
             self._line(d, cx, cy, cx, cy + sy2 * c, 2, (*TEAL, 235))
+            self._line(d, cx + sx * (c + 7), cy, cx + sx * (c + 15), cy, 1,
+                       (*BLUE, 190))
 
         # 分隔线
         self._line(d, 24, 104, W - 24, 104, 1, (*TEAL_DIM, 170))
         self._line(d, DIV_X, 116, DIV_X, 470, 1, (*TEAL_DIM, 150))
 
         # 静态区块标题 + 页脚
-        self._txt(d, RX, 118, "▮ SYSTEM", _mono(11), (*TEAL, 235))
-        self._txt(d, RX, 286, "▮ NOTES", _mono(11), (*TEAL, 235))
-        self._txt(d, LX + 2, 384, "▮ AUDIO", _mono(10), (*TEAL_DIM, 230))
+        self._txt(d, RX, 118, "▮ SYSTEM TELEMETRY", _mono(11), (*TEAL, 235))
+        self._txt(d, RX, 286, "▮ MEMORY NOTES", _mono(11), (*TEAL, 235))
+        self._txt(d, LX + 2, 384, "▮ AUDIO SPECTRUM", _mono(10), (*TEAL_DIM, 230))
         self._txt(d, W // 2, H - 20,
                   "J A R V I S   D I S P L A Y   S Y S T E M",
                   _mono(10), (*TEAL_DIM, 235), anchor="ma")
@@ -509,21 +581,32 @@ class DesktopPet:
                   (*TEAL, 255))
         self._txt(d, 30, 82, date_str, _mono(13), (205, 240, 248, 255))
 
-        temp = self._weather.temp or "--°"
-        cond = self._weather.text or "SYS ONLINE"
-        self._txt(d, RXE, 26, temp, _mono(32), (*TEAL_HI, 255), anchor="ra")
-        self._txt(d, RXE, 62, cond[:18], _mono(12), (195, 232, 242, 245),
+        cpu = self._tele.cpu_percent()
+        cpu_pct = int(round(cpu * 100))
+        cpu_col = AMBER if cpu >= 0.85 else GREEN if cpu < 0.55 else TEAL_HI
+        self._txt(d, RXE, 25, f"{cpu_pct:02d}%", _mono(34),
+                  (*cpu_col, 255), anchor="ra")
+        self._txt(d, RXE - 118, 34, "CPU", _mono(12), (*TEAL, 230),
                   anchor="ra")
+        self._txt(d, RXE, 64, "PROCESSOR LOAD", _mono(11),
+                  (196, 232, 242, 245), anchor="ra")
+        self._line(d, RXE - 118, 81, RXE, 81, 2, (*TEAL_DIM, 130))
+        self._line(d, RXE - 118, 81, RXE - 118 + 118 * cpu, 81, 2,
+                   (*cpu_col, 245))
 
     # ---- 弧反应堆 ----------------------------------------------------
     def _draw_reactor(self, d, color) -> None:
         rr, gg, bb = color
+        voice_level = self._audio_level if self._state == "listening" else 0.0
+        voice_active = voice_level > 0.22 or time.time() < self._audio_peak_until
         ph = self._phase
         spin = ph * (60 if self._state == "thinking" else 9)
-        if self._state == "speaking":
+        if voice_active:
+            pulse = 1.0 + 0.08 * math.sin(ph * 4.0) + voice_level * 0.07
+        elif self._state == "speaking":
             pulse = 1.0 + 0.05 * math.sin(ph * 2.4)
         elif self._state == "listening":
-            pulse = 1.0 + 0.035 * math.sin(ph * 1.7)
+            pulse = 1.0 + 0.018 * math.sin(ph * 1.7)
         else:
             pulse = 1.0 + 0.03 * math.sin(ph * 0.9)
         R = REACTOR_R * pulse
@@ -533,12 +616,34 @@ class DesktopPet:
             frac = i / 16
             self._ell(d, cx, cy, R * (1.0 + 0.42 * frac),
                       fill=(rr, gg, bb, int(26 * (1 - frac) ** 2)))
+        self._seg_ring(d, cx, cy, R * 1.48, 1.2, (*BLUE, 120),
+                       segs=72, gap=5.5, rot=spin * 0.18)
+        self._seg_ring(d, cx, cy, R * 1.36, 1.1, (rr, gg, bb, 110),
+                       segs=36, gap=7.0, rot=-spin * 0.33)
         self._seg_ring(d, cx, cy, R * 1.22, 2.5, (rr, gg, bb, 205),
                        segs=54, gap=2.2, rot=-spin * 0.4)
         self._seg_ring(d, cx, cy, R * 1.05, 6, (rr, gg, bb, 150),
                        segs=12, gap=9, rot=spin)
+        if voice_active:
+            self._emit_particles(cx, cy, R, voice_level)
+            self._draw_particles(d)
+            for k in range(3):
+                ring = R * (1.16 + k * 0.16 + voice_level * 0.22)
+                alpha = int(150 * max(0.15, 1.0 - k * 0.24))
+                self._ell(d, cx, cy, ring, outline=(*TEAL, alpha),
+                          width=max(1, int((1.0 + voice_level * 2.0) * S)))
         self._ell(d, cx, cy, R * 0.92, outline=(rr, gg, bb, 220),
                   width=max(1, int(1.5 * S)))
+        self._ell(d, cx, cy, R * 0.68, outline=(*BLUE, 130),
+                  width=max(1, int(1.0 * S)))
+
+        for k in range(24):
+            a = math.radians(k * 15 + spin * 0.12)
+            r0 = R * (0.48 if k % 2 else 0.56)
+            r1 = R * (0.88 if k % 2 else 0.98)
+            self._line(d, cx + math.cos(a) * r0, cy + math.sin(a) * r0,
+                       cx + math.cos(a) * r1, cy + math.sin(a) * r1,
+                       0.8, (rr, gg, bb, 60 if k % 2 else 95))
 
         n = 10
         r_in, r_out = R * 0.42, R * 0.82
@@ -558,6 +663,8 @@ class DesktopPet:
 
         self._ell(d, cx, cy, R * 0.4, outline=(rr, gg, bb, 230),
                   width=max(1, int(1.2 * S)))
+        self._ell(d, cx, cy, R * 0.18, outline=(*TEAL_HI, 230),
+                  width=max(1, int(1.0 * S)))
         core = 10
         for i in range(core, 0, -1):
             frac = i / core
@@ -569,6 +676,37 @@ class DesktopPet:
         self._txt(d, cx, cy + R * 1.34, STATE_LABEL.get(self._state, "STANDBY"),
                   _mono(12), (rr, gg, bb, 255), anchor="ma")
 
+    def _emit_particles(self, cx: float, cy: float, r: float, level: float) -> None:
+        count = max(2, int(5 + level * 16))
+        for _ in range(count):
+            a = random.random() * math.tau
+            speed = 1.0 + random.random() * 2.8 + level * 2.4
+            self._particles.append({
+                "x": cx + math.cos(a) * r * 1.05,
+                "y": cy + math.sin(a) * r * 1.05,
+                "vx": math.cos(a) * speed,
+                "vy": math.sin(a) * speed,
+                "life": 18 + random.random() * 24,
+                "size": 1.1 + random.random() * 2.6 + level * 2.2,
+            })
+        self._particles = self._particles[-180:]
+
+    def _draw_particles(self, d) -> None:
+        alive: list[dict[str, float]] = []
+        for p in self._particles:
+            life = p["life"] - 1
+            if life <= 0:
+                continue
+            p["x"] += p["vx"]
+            p["y"] += p["vy"]
+            p["vx"] *= 0.97
+            p["vy"] *= 0.97
+            p["life"] = life
+            alpha = int(220 * min(1.0, life / 28))
+            self._ell(d, p["x"], p["y"], p["size"], fill=(*TEAL_HI, alpha))
+            alive.append(p)
+        self._particles = alive
+
     # ---- 音频波形 ----------------------------------------------------
     def _draw_waveform(self, d, color) -> None:
         rr, gg, bb = color
@@ -576,7 +714,9 @@ class DesktopPet:
         midy = 428
         self._line(d, x0, midy, x1, midy, 1, (*TEAL_DIM, 120))
 
-        amp = {"speaking": 30, "listening": 22, "thinking": 9}.get(self._state, 6)
+        mic_boost = self._audio_level * 26 if self._state == "listening" else 0
+        amp = {"speaking": 30, "listening": 10 + mic_boost,
+               "thinking": 9}.get(self._state, 6)
         bars = 48
         step = (x1 - x0) / bars
         ph = self._phase
@@ -602,7 +742,7 @@ class DesktopPet:
             ("DISK", f"{free:.0f}G FREE / {total:.0f}G", used, False),
             ("POWER", (f"{pct}%" + ("  CHG" if charging else ""))
              if pct is not None else "--", (pct or 0) / 100, True),
-            ("CPU LOAD", f"{la:.2f}  {cpu * 100:.0f}%", cpu, False),
+            ("CPU CORE", f"{cpu * 100:.0f}%  L{la:.2f}", cpu, False),
             ("UPTIME", self._tele.uptime(), None, False),
         ]
         x, w, y0 = RX, RXE - RX, 146
@@ -616,7 +756,9 @@ class DesktopPet:
                 self._line(d, x, by, x + w, by, 2, (*TEAL_DIM, 110))
                 fc = TEAL
                 if (good_high and frac < 0.2) or (not good_high and frac > 0.85):
-                    fc = (240, 150, 80)
+                    fc = AMBER
+                elif label == "CPU CORE" and frac < 0.55:
+                    fc = GREEN
                 self._line(d, x, by, x + w * max(0.02, frac), by, 2, (*fc, 255))
 
     # ---- 笔记 / 待办 -------------------------------------------------

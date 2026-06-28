@@ -118,8 +118,9 @@ GPTSOVITS_TEXT_LANG = os.environ.get("GPTSOVITS_TEXT_LANG", "zh")
 GPTSOVITS_PROMPT_LANG = os.environ.get("GPTSOVITS_PROMPT_LANG", "zh")
 
 # say 后端的声音（`say -v '?'` 可查看全部）。
-# 默认中文男声 Eddy；想换成婷婷(女声)设 JARVIS_VOICE=Tingting。
-TTS_VOICE = os.environ.get("JARVIS_VOICE", "Eddy")
+# macOS 上默认用系统普通话声音 Tingting；可用 JARVIS_VOICE 覆盖。
+TTS_VOICE = os.environ.get(
+    "JARVIS_VOICE", "Tingting" if IS_MACOS else "Eddy")
 TTS_RATE = int(os.environ.get("JARVIS_RATE", "190"))   # 语速，字/分钟
 
 # 唤醒词（及 Whisper 常见的同音误写变体，做模糊匹配用）
